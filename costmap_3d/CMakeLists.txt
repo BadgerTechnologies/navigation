@@ -19,6 +19,7 @@ find_package(catkin REQUIRED COMPONENTS
   pluginlib
   roscpp
   geometry_msgs
+  map_msgs
   octomap_msgs
   pcl_ros
   pcl_msgs
@@ -77,6 +78,7 @@ catkin_package(
     pluginlib
     roscpp
     geometry_msgs
+    map_msgs
     octomap_msgs
     pcl_ros
     pcl_msgs

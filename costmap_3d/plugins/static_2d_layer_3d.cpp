@@ -36,6 +36,8 @@
  *********************************************************************/
 #include "costmap_3d/static_2d_layer_3d.h"
 
+#include <cstdint>
+
 #include <pluginlib/class_list_macros.h>
 
 #include "costmap_3d/costmap_3d.h"
@@ -46,6 +48,12 @@ namespace costmap_3d
 {
 
 Static2DLayer3D::Static2DLayer3D()
+  : subscribe_to_updates_(false),
+    map_received_(false),
+    map_size_x_(0),
+    map_size_y_(0),
+    map_origin_x_(0.0),
+    map_origin_y_(0.0)
 {
   current_ = false;
 }
@@ -66,6 +74,8 @@ void Static2DLayer3D::initialize(LayeredCostmap3D* parent, std::string name, tf2
   z_max_ = pnh_.param("z_max", 0.0);
   lethal_cost_threshold_ = static_cast<int8_t>(pnh_.param<int>("lethal_cost_threshold", 100));
   unknown_to_lethal_ = pnh_.param<bool>("unknown_to_lethal", false);
+  subscribe_to_updates_ = pnh_.param<bool>("subscribe_to_updates", false);
+  updates_topic_ = pnh_.param("updates_topic", map_topic_ + "_updates");
 
   ROS_INFO_STREAM("Static2DLayer3D " << name << ": initializing");
   ROS_INFO_STREAM("  map_topic: " << map_topic_);
@@ -73,6 +83,11 @@ void Static2DLayer3D::initialize(LayeredCostmap3D* parent, std::string name, tf2
   ROS_INFO_STREAM("  z_max_: " << z_max_);
   ROS_INFO_STREAM("  lethal_cost_threshold: " << static_cast<int>(lethal_cost_threshold_));
   ROS_INFO_STREAM("  unknown_to_lethal: " << unknown_to_lethal_);
+  ROS_INFO_STREAM("  subscribe_to_updates: " << subscribe_to_updates_);
+  if (subscribe_to_updates_)
+  {
+    ROS_INFO_STREAM("  updates_topic: " << updates_topic_);
+  }
 
   dsrv_.reset(new dynamic_reconfigure::Server<costmap_3d::GenericPluginConfig>(pnh_));
   dsrv_->setCallback(std::bind(&Static2DLayer3D::reconfigureCallback, this,
@@ -115,6 +130,7 @@ void Static2DLayer3D::deactivate()
   unsubscribe();
   std::lock_guard<Layer3D> lock(*this);
   active_ = false;
+  map_received_ = false;
   super::deactivate();
   if (costmap_)
   {
@@ -141,6 +157,7 @@ void Static2DLayer3D::reset()
   // Resubscribing is also what the costmap_2d static layer does on reset.
   unsubscribe();
   std::lock_guard<Layer3D> lock(*this);
+  map_received_ = false;
   if (costmap_)
   {
     // Ensure the next costmap update will not have any old information from
@@ -163,11 +180,17 @@ void Static2DLayer3D::subscribe()
 {
   map_sub_ = pnh_.subscribe<nav_msgs::OccupancyGrid>(map_topic_, 1, std::bind(
       &Static2DLayer3D::occupancyGridCallback, this, std::placeholders::_1));
+  if (subscribe_to_updates_)
+  {
+    map_update_sub_ = pnh_.subscribe<map_msgs::OccupancyGridUpdate>(updates_topic_, 10, std::bind(
+        &Static2DLayer3D::occupancyGridUpdateCallback, this, std::placeholders::_1));
+  }
 }
 
 void Static2DLayer3D::unsubscribe()
 {
   map_sub_.shutdown();
+  map_update_sub_.shutdown();
 }
 
 void Static2DLayer3D::matchSize(const geometry_msgs::Point& min, const geometry_msgs::Point& max, double resolution)
@@ -184,6 +207,12 @@ void Static2DLayer3D::matchSize(const geometry_msgs::Point& min, const geometry_
   if (need_resubscribe)
   {
     unsubscribe();
+    {
+      // The old map geometry no longer applies, so wait for the full map again
+      // before applying any updates.
+      std::lock_guard<Layer3D> lock(*this);
+      map_received_ = false;
+    }
     subscribe();
   }
 }
@@ -229,6 +258,7 @@ void Static2DLayer3D::occupancyGridCallback(const nav_msgs::OccupancyGridConstPt
     ROS_WARN_STREAM_THROTTLE(1.0, "Static2DLayer3D " << name_ << ": received map in frame " <<
                              grid->header.frame_id << " but global frame is " <<
                              layered_costmap_3d_->getGlobalFrameID() << ", ignoring");
+    invalidateMap();
     return;
   }
 
@@ -237,6 +267,7 @@ void Static2DLayer3D::occupancyGridCallback(const nav_msgs::OccupancyGridConstPt
     ROS_WARN_STREAM_THROTTLE(1.0, "Static2DLayer3D " << name_ << ": received map with resolution " <<
                              grid->info.resolution << " but costmap resolution is " <<
                              costmap_->getResolution() << ", ignoring");
+    invalidateMap();
     return;
   }
 
@@ -314,9 +345,98 @@ void Static2DLayer3D::occupancyGridCallback(const nav_msgs::OccupancyGridConstPt
     // Make the changes
     eraseCells(erase_cells);
     markAndClearCells(new_cells);
+
+    // Remember the geometry of this map, as updates are relative to it.
+    map_size_x_ = size_x;
+    map_size_y_ = size_y;
+    map_origin_x_ = origin_x;
+    map_origin_y_ = origin_y;
+    map_received_ = true;
   }
   // Finally up to date!
   current_ = true;
+}
+
+void Static2DLayer3D::invalidateMap()
+{
+  std::lock_guard<Layer3D> lock(*this);
+  map_received_ = false;
+}
+
+void Static2DLayer3D::setColumnCost(octomap::key_type key_x, octomap::key_type key_y,
+                                    octomap::key_type key_z_min, octomap::key_type key_z_max,
+                                    Cost cost)
+{
+  for (octomap::key_type key_z = key_z_min; key_z <= key_z_max; ++key_z)
+  {
+    const Costmap3DIndex key(key_x, key_y, key_z);
+    // Only touch cells that actually change.
+    const Costmap3D::NodeType* const old_node = costmap_->search(key);
+    if (cost == UNKNOWN)
+    {
+      if (old_node)
+      {
+        setCellCost(key, UNKNOWN);
+      }
+    }
+    else if (!old_node || old_node->getValue() != cost)
+    {
+      setCellCost(key, cost);
+    }
+  }
+}
+
+void Static2DLayer3D::occupancyGridUpdateCallback(const map_msgs::OccupancyGridUpdateConstPtr& update)
+{
+  std::lock_guard<Layer3D> lock(*this);
+  // Updates are relative to the last full map, so we need to have processed
+  // one, and we need to be active.
+  if (!active_ || !costmap_ || !map_received_)
+  {
+    ROS_DEBUG_STREAM_THROTTLE(5.0, "Static2DLayer3D " << name_ <<
+                              ": ignoring map update received without an active map");
+    return;
+  }
+
+  if (update->width == 0 || update->height == 0)
+  {
+    return;
+  }
+
+  // Use 64 bits to avoid overflow from malformed messages.
+  if (static_cast<uint64_t>(update->x) + update->width > map_size_x_ ||
+      static_cast<uint64_t>(update->y) + update->height > map_size_y_)
+  {
+    ROS_WARN_STREAM_THROTTLE(5.0, "Static2DLayer3D " << name_ << ": ignoring map update at (" <<
+                             update->x << ", " << update->y << ") of size " << update->width << " X " <<
+                             update->height << " that does not fit in " << map_size_x_ << " X " <<
+                             map_size_y_ << " map");
+    return;
+  }
+
+  if (update->data.size() < static_cast<size_t>(update->width) * update->height)
+  {
+    ROS_WARN_STREAM_THROTTLE(5.0, "Static2DLayer3D " << name_ << ": ignoring map update with " <<
+                             update->data.size() << " cells, expected " << update->width << " X " <<
+                             update->height);
+    return;
+  }
+
+  const double resolution = costmap_->getResolution();
+  const octomap::key_type key_z_min = costmap_->coordToKey(z_min_);
+  const octomap::key_type key_z_max = costmap_->coordToKey(z_max_);
+  size_t di = 0;
+  for (unsigned int j = update->y; j < update->y + update->height; ++j)
+  {
+    const double y = map_origin_y_ + j * resolution + resolution / 2.0;
+    const octomap::key_type key_y = costmap_->coordToKey(y);
+    for (unsigned int i = update->x; i < update->x + update->width; ++i)
+    {
+      const double x = map_origin_x_ + i * resolution + resolution / 2.0;
+      const octomap::key_type key_x = costmap_->coordToKey(x);
+      setColumnCost(key_x, key_y, key_z_min, key_z_max, occupancyGridToCost(update->data[di++]));
+    }
+  }
 }
 
 }  // namespace costmap_3d

@@ -30,6 +30,7 @@
   <depend>pluginlib</depend>
   <depend>roscpp</depend>
   <depend>geometry_msgs</depend>
+  <depend>map_msgs</depend>
   <depend>octomap</depend>
   <depend>octomap_msgs</depend>
   <depend>costmap_3d_msgs</depend>
